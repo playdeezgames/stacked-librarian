@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stacked Librarian of SPLORR!!</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #050a07; color: #6f9a7a; font: 12px/1.4 monospace; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  canvas { touch-action: none; display: block; }
+  footer { margin-top: 8px; text-align: center; max-width: 90vw; }
+  footer a { color: #d8f5dc; }
+</style>
+</head>
+<body>
+<canvas id="screen"></canvas>
+<footer>
+  Stacked Librarian of SPLORR!!, a SPLORR!! game by TheGrumpyGameDev. Font m5x7 by Daniel Linssen (CC0).
+  Made in Odin by an AI agent (Claude Code) at the author's direction. The books and authors are made up.<br>
+  <a href="https://thegrumpygamedev.itch.io/">itch.io</a> · <a href="https://opengame.io/@thegrumpygamedev">opengame.io</a> · <a href="https://playdeezgames.github.io/oeuvre-of-splorr/">more games</a>
+</footer>
+<script type="text/javascript" src="odin.js"></script>
+<script>
+  // Logical size matches W / H in src/web/main.odin. The backing store is drawn at the zoom, so lines are
+  // smooth while the bitmap text stays crisp at a whole-number scale.
+  const W = 320, H = 200;
+  const cv = document.getElementById("screen");
+  const ctx = cv.getContext("2d");
+  let zoom = 1;
+  const css = (rgb) => "#" + (rgb >>> 0).toString(16).padStart(6, "0");
+
+  // ?remote: a TV app with only a remote (the Fire TV wrapper), so the hints name the remote's buttons.
+  const REMOTE = new URLSearchParams(location.search).has("remote");
+  // The zoom counts device pixels, so high-density screens (a TV's web view is 960x540 at 2x) get a
+  // larger whole-number scale. Room is left for the footer only while it shows.
+  const fit = () => {
+    const dpr = window.devicePixelRatio || 1;
+    const foot = document.querySelector("footer");
+    const room = foot && foot.offsetHeight ? foot.offsetHeight + 16 : 0;
+    zoom = Math.max(1, Math.floor(Math.min(innerWidth * dpr / W, (innerHeight - room) * dpr / H)));
+    cv.width = W * zoom; cv.height = H * zoom;
+    cv.style.width = W * zoom / dpr + "px"; cv.style.height = H * zoom / dpr + "px";
+    ctx.setTransform(zoom, 0, 0, zoom, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+  };
+  addEventListener("resize", fit);
+  fit();
+
+  // Bitmap font: m5x7, ASCII 32..126 in a 16x6 grid of 8x9 cells, 7 rows above the baseline.
+  const FONT_W = 8, FONT_H = 9, FONT_BASE = 7;
+  const font = new Image();
+  font.src = "font.png";
+  const fontAdvance = [];
+  const fontTinted = new Map();
+  font.onload = () => {
+    const probe = document.createElement("canvas");
+    probe.width = font.width; probe.height = font.height;
+    const pc = probe.getContext("2d");
+    pc.drawImage(font, 0, 0);
+    const px = pc.getImageData(0, 0, font.width, font.height).data;
+    for (let i = 0; i < 95; i++) {
+      const cx = (i % 16) * FONT_W, cy = Math.floor(i / 16) * FONT_H;
+      let right = -1;
+      for (let x = 0; x < FONT_W; x++)
+        for (let y = 0; y < FONT_H; y++)
+          if (px[((cy + y) * font.width + cx + x) * 4 + 3] > 0) right = Math.max(right, x);
+      fontAdvance[i] = right < 0 ? 3 : right + 2; // ink plus one pixel of spacing
+    }
+  };
+  const glyph = (ch) => { const i = ch.charCodeAt(0) - 32; return i >= 0 && i < 95 ? i : 0; };
+  const measure = (str, scale) => {
+    if (!fontAdvance.length) return str.length * 5 * scale; // before the font decodes: a fair guess
+    let w = 0;
+    for (const ch of str) w += fontAdvance[glyph(ch)] * scale;
+    return w;
+  };
+  const tintedFont = (rgb) => {
+    let c = fontTinted.get(rgb);
+    if (!c) {
+      c = document.createElement("canvas");
+      c.width = font.width; c.height = font.height;
+      const g = c.getContext("2d");
+      g.drawImage(font, 0, 0);
+      g.globalCompositeOperation = "source-in";
+      g.fillStyle = css(rgb);
+      g.fillRect(0, 0, c.width, c.height);
+      fontTinted.set(rgb, c);
+    }
+    return c;
+  };
+  const drawBitmapText = (x, y, str, rgb, scale, centered) => {
+    if (!fontAdvance.length) return; // font not decoded yet
+    const width = measure(str, scale);
+    let px = Math.round(centered ? x - width / 2 : x);
+    px = Math.max(1, Math.min(px, W - 1 - width)); // keep the text on screen
+    const top = Math.round(y) - FONT_BASE * scale;
+    const sheet = tintedFont(rgb);
+    for (const ch of str) {
+      const i = glyph(ch);
+      ctx.drawImage(sheet, (i % 16) * FONT_W, Math.floor(i / 16) * FONT_H, FONT_W, FONT_H,
+                    px, top, FONT_W * scale, FONT_H * scale);
+      px += fontAdvance[i] * scale;
+    }
+  };
+
+  // --- Shapes ---------------------------------------------------------------------------------
+  const memory = new odin.WasmMemoryInterface();
+  const ex = () => memory.exports || {};
+  const poly = (ptr, n, fill, fillAlpha, line, dashed) => {
+    const p = new Float32Array(memory.memory.buffer, ptr, n * 2);
+    ctx.beginPath();
+    ctx.moveTo(p[0], p[1]);
+    for (let i = 1; i < n; i++) ctx.lineTo(p[i * 2], p[i * 2 + 1]);
+    ctx.closePath();
+    if (fillAlpha > 0) { ctx.globalAlpha = fillAlpha; ctx.fillStyle = css(fill); ctx.fill(); ctx.globalAlpha = 1; }
+    ctx.strokeStyle = css(line);
+    ctx.lineWidth = 0.8;
+    ctx.lineJoin = "round";
+    if (dashed) ctx.setLineDash([2, 2]);
+    ctx.stroke();
+    if (dashed) ctx.setLineDash([]);
+  };
+  const line = (x1, y1, x2, y2, rgb) => {
+    ctx.strokeStyle = css(rgb); ctx.lineWidth = 0.6;
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+  };
+
+  // --- Sound ----------------------------------------------------------------------------------
+  // Order matches `Sound` in game/game.odin. Each is a wave and a list of [Hz, seconds]; noise is a burst.
+  const SOUNDS = [
+    { wave: "triangle", notes: [[110, 0.04]], gain: 0.06 },                          // Step
+    { wave: "square", notes: [[70, 0.06]], gain: 0.05 },                             // Bump
+    { wave: "triangle", notes: [[160, 0.04], [220, 0.05]], gain: 0.10 },             // Pick
+    { wave: "sine", notes: [[110, 0.06], [80, 0.06]], gain: 0.18 },                  // Drop
+    { noise: 0.05, filter: 4500, gain: 0.35 },                                       // Shutter
+    { noise: 0.16, filter: 1600, gain: 0.30 },                                       // Flip (a book turned over)
+    { wave: "square", notes: [[1200, 0.015]], gain: 0.03 },                          // Key
+    { wave: "square", notes: [[659, 0.06], [880, 0.10]], gain: 0.05 },               // Found (a lookup done)
+    { wave: "sine", notes: [[150, 0.05], [100, 0.09]], gain: 0.22 },                 // Shelve
+    { noise: 0.22, filter: 700, gain: 0.45 },                                        // Box (the next box opened)
+    { wave: "square", notes: [[523, 0.1], [659, 0.1], [784, 0.1], [1047, 0.3]], gain: 0.05 }, // House catalogued
+  ];
+  let audio = null;
+  const unlock = () => {
+    if (audio) return;
+    try { audio = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { audio = null; }
+  };
+  addEventListener("pointerdown", unlock);
+  addEventListener("keydown", unlock);
+  const playSound = (id) => {
+    const s = SOUNDS[id];
+    if (!audio || !s) return;
+    let t = audio.currentTime;
+    if (s.noise) {
+      const n = Math.floor(audio.sampleRate * s.noise);
+      const buf = audio.createBuffer(1, n, audio.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, 3);
+      const src = audio.createBufferSource(), f = audio.createBiquadFilter(), g = audio.createGain();
+      src.buffer = buf; f.type = "lowpass"; f.frequency.value = s.filter; g.gain.value = s.gain;
+      src.connect(f).connect(g).connect(audio.destination);
+      src.start(t);
+      return;
+    }
+    for (const [f, d] of s.notes) {
+      if (f > 0) {
+        const o = audio.createOscillator(), g = audio.createGain();
+        o.type = s.wave; o.frequency.value = f;
+        g.gain.setValueAtTime(s.gain || 0.08, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + d);
+        o.connect(g).connect(audio.destination);
+        o.start(t); o.stop(t + d);
+      }
+      t += d;
+    }
+  };
+
+  // --- Music ----------------------------------------------------------------------------------
+  // A short looping tune made in Web Audio, after VHS Bootlegger's: 8 bars of C Am F G C Am Dm G at
+  // 92 bpm, triangle bass in eighths, a quiet square arpeggio in sixteenths, a lead on quarter notes and a
+  // soft noise hat. M turns it on and off (saved).
+  const MUSIC_KEY = "stacked-librarian-music";
+  let musicOn = true;
+  try { musicOn = localStorage.getItem(MUSIC_KEY) !== "0"; } catch (e) {}
+  const hz = (m) => 440 * Math.pow(2, (m - 69) / 12);
+  const CHORDS = [[48, 52, 55], [57, 60, 64], [53, 57, 60], [55, 59, 62],
+                  [48, 52, 55], [57, 60, 64], [50, 53, 57], [55, 59, 62]];
+  const LEAD = [ // one MIDI note (or 0 for a rest) per quarter, 4 a bar
+    72, 0, 76, 74,  72, 0, 69, 0,  69, 72, 77, 76,  74, 0, 71, 0,
+    72, 76, 79, 77,  76, 0, 72, 0,  74, 77, 76, 74,  71, 0, 74, 0,
+  ];
+  const STEP = 60 / 92 / 4; // one sixteenth
+  let musicGain = null, musicStep = 0, musicNext = 0;
+  const tone = (wave, f, t, d, gain) => {
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = wave; o.frequency.value = f;
+    g.gain.setValueAtTime(gain, t);
+    g.gain.exponentialRampToValueAtTime(0.0005, t + d);
+    o.connect(g).connect(musicGain);
+    o.start(t); o.stop(t + d + 0.02);
+  };
+  const hat = (t) => {
+    const n = Math.floor(audio.sampleRate * 0.03);
+    const buf = audio.createBuffer(1, n, audio.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+    const src = audio.createBufferSource(), f = audio.createBiquadFilter(), g = audio.createGain();
+    src.buffer = buf; f.type = "highpass"; f.frequency.value = 7000; g.gain.value = 0.05;
+    src.connect(f).connect(g).connect(musicGain);
+    src.start(t);
+  };
+  const scheduleMusic = () => {
+    if (!audio || !musicOn || document.hidden) return;
+    if (!musicGain) { musicGain = audio.createGain(); musicGain.gain.value = 1; musicGain.connect(audio.destination); }
+    if (musicNext < audio.currentTime) musicNext = audio.currentTime + 0.05;
+    while (musicNext < audio.currentTime + 0.25) {
+      const t = musicNext, s = musicStep % 128, bar = s >> 4, chord = CHORDS[bar];
+      if (s % 2 === 0) tone("triangle", hz(chord[0] - 12 + ((s >> 1) % 2 ? 12 : 0)), t, STEP * 1.8, 0.09);
+      tone("square", hz(chord[s % 3] + 12), t, STEP * 0.8, 0.012);
+      if (s % 4 === 0 && LEAD[s >> 2]) tone("triangle", hz(LEAD[s >> 2]), t, STEP * 3.5, 0.05);
+      if (s % 4 === 2) hat(t);
+      musicStep++; musicNext += STEP;
+    }
+  };
+  setInterval(scheduleMusic, 60);
+  const toggleMusic = () => {
+    musicOn = !musicOn;
+    try { localStorage.setItem(MUSIC_KEY, musicOn ? "1" : "0"); } catch (e) {}
+    if (musicGain) musicGain.gain.value = musicOn ? 1 : 0;
+    if (musicOn) musicNext = 0;
+  };
+  addEventListener("keydown", (e) => {
+    if (e.code === "KeyM" && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) toggleMusic();
+  });
+
+  // --- Input ----------------------------------------------------------------------------------
+  // Commands match `Command` in game/game.odin.
+  const FORWARD = 0, BACK = 1, TURN_LEFT = 2, TURN_RIGHT = 3, STRAFE_LEFT = 4, STRAFE_RIGHT = 5, ACTION = 6, ABOUT = 7;
+  const KEYS = {
+    ArrowUp: FORWARD, KeyW: FORWARD, ArrowDown: BACK, KeyS: BACK,
+    ArrowLeft: TURN_LEFT, KeyQ: TURN_LEFT, ArrowRight: TURN_RIGHT, KeyE: TURN_RIGHT,
+    KeyA: STRAFE_LEFT, KeyD: STRAFE_RIGHT, // the user's layout (December 8, 2026)
+    Space: ACTION, Enter: ACTION, NumpadEnter: ACTION,
+    KeyI: ABOUT, // the About screen, from the title
+  };
+  const send = (cmd) => { if (ex().press) ex().press(cmd); };
+  addEventListener("keydown", (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const cmd = KEYS[e.code];
+    if (cmd === undefined) return;
+    e.preventDefault();
+    if (!e.repeat || cmd <= BACK) send(cmd); // held arrows keep walking
+  });
+  // Touch or click: left quarter turns left, right quarter turns right, the middle's top half walks
+  // forward and its bottom half is the action (use whatever is faced). The whole page listens, not
+  // just the canvas: the canvas is a whole-number zoom, and the margins round it (the same colour as
+  // the game, so they look like the game) count as its nearest edge (December 12, 2026: OpenGame's
+  // 1144x644 frame left 92 dead pixels a side).
+  addEventListener("pointerdown", (e) => {
+    if (e.target.closest && e.target.closest("a, button, footer")) return;
+    e.preventDefault();
+    const r = cv.getBoundingClientRect();
+    const clamp = (v) => Math.min(1, Math.max(0, v));
+    const x = clamp((e.clientX - r.left) / r.width), y = clamp((e.clientY - r.top) / r.height);
+    // On the title, the bottom strip (under "Press Space or click to start") opens About.
+    if (ex().on_title && ex().on_title() && y > 0.8) send(ABOUT);
+    else if (x < 0.25) send(TURN_LEFT);
+    else if (x > 0.75) send(TURN_RIGHT);
+    else send(y < 0.5 ? FORWARD : ACTION);
+  });
+  // Gamepad: d-pad or left stick to walk and turn, shoulders to sidestep, A for the action.
+  const padWas = {};
+  const pollPad = () => {
+    const now = {};
+    for (const p of (navigator.getGamepads ? navigator.getGamepads() : [])) {
+      if (!p) continue;
+      const b = (i) => p.buttons[i] && p.buttons[i].pressed;
+      const ax = p.axes[0] || 0, ay = p.axes[1] || 0;
+      if (b(0)) now[ACTION] = true;
+      if (b(12) || ay < -0.6) now[FORWARD] = true;
+      if (b(13) || ay > 0.6) now[BACK] = true;
+      if (b(14) || ax < -0.6) now[TURN_LEFT] = true;
+      if (b(15) || ax > 0.6) now[TURN_RIGHT] = true;
+      if (b(4)) now[STRAFE_LEFT] = true;
+      if (b(5)) now[STRAFE_RIGHT] = true;
+    }
+    for (const k in now) if (!padWas[k]) send(+k);
+    for (const k in padWas) delete padWas[k];
+    Object.assign(padWas, now);
+    requestAnimationFrame(pollPad);
+  };
+  requestAnimationFrame(pollPad);
+
+  const HOUSE_KEY = "stacked-librarian-house";
+  odin.runWasm("game.wasm", null, {
+    canvas: {
+      clear_screen: (rgb) => { ctx.fillStyle = css(rgb); ctx.fillRect(0, 0, W, H); },
+      poly,
+      line,
+      play_sound: (id) => playSound(id),
+      remote_mode: () => REMOTE,
+      // The whole house: the game's state bytes, base64 in localStorage.
+      save_state: (ptr, n) => {
+        try {
+          const b = new Uint8Array(memory.memory.buffer, ptr, n);
+          let t = "";
+          for (let i = 0; i < n; i++) t += String.fromCharCode(b[i]);
+          localStorage.setItem(HOUSE_KEY, btoa(t));
+        } catch (e) {}
+      },
+      load_state: (ptr, n) => {
+        try {
+          // An older, shorter save fills the front; the game decides whether it can use it.
+          const t = atob(localStorage.getItem(HOUSE_KEY) || "");
+          if (t.length === 0 || t.length > n) return 0;
+          const b = new Uint8Array(memory.memory.buffer, ptr, t.length);
+          for (let i = 0; i < t.length; i++) b[i] = t.charCodeAt(i);
+          return t.length;
+        } catch (e) { return 0; }
+      },
+      draw_text: (x, y, ptr, len, rgb, scale, centered) => {
+        drawBitmapText(x, y, memory.loadString(ptr, len), rgb, scale, centered);
+      },
+    },
+  }, memory);
+</script>
+</body>
+</html>
